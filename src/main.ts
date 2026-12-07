@@ -758,6 +758,8 @@ const viewCard = h(
 app.append(panel, h('main', { class: 'stage' }, toolbar, viewport));
 viewport.append(viewCard, status);
 viewer = new Viewer(viewport);
+// 開発時だけ、スクリーンショット撮影用に視点を操作できるようにする
+if (import.meta.env.DEV) (window as unknown as { __viewer: Viewer }).__viewer = viewer;
 
 window.addEventListener('keydown', (e) => {
   const target = e.target as HTMLElement;
