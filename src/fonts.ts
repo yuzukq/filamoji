@@ -41,6 +41,11 @@ export function fetchCatalog(): Promise<CatalogFont[]> {
         .filter((f) => f.weights?.length)
         .map((f) => ({ family: f.family, weights: [...f.weights].sort((a, b) => a - b), subsets: f.subsets, category: f.category })),
     )
+    .then((list) => {
+      // おすすめのフォントを先頭に並べる（検索していないときに見つけやすいように）
+      const featured = FALLBACK_CATALOG.map((f) => list.find((x) => x.family === f.family)).filter((f): f is CatalogFont => !!f);
+      return [...featured, ...list.filter((f) => !featured.includes(f))];
+    })
     .catch(() => FALLBACK_CATALOG);
   return catalogPromise;
 }
@@ -100,4 +105,47 @@ export async function loadFallbackFonts(weight: number, text: string): Promise<F
   ];
   const settled = await Promise.allSettled(jobs);
   return settled.flatMap((s) => (s.status === 'fulfilled' ? [s.value] : []));
+}
+
+const previewCache = new Map<string, Promise<string | null>>();
+let previewSeq = 0;
+
+/**
+ * 一覧の見本表示用に、指定した文字だけを含むフォントをブラウザに登録する。
+ * 同じフォント名で文字の違うサブセットを何度も登録すると互いに上書きしてしまうので、
+ * 見本ごとに別名（pv-N）で登録し、その名前を返す。取得できなければ null。
+ */
+export function loadPreviewFace(family: string, weight: number, text: string): Promise<string | null> {
+  const chars = [...new Set(Array.from(text).filter((c) => !/\s/.test(c)))].sort().join('');
+  const key = `${family}|${weight}|${chars}`;
+  let p = previewCache.get(key);
+  if (!p) {
+    p = (async () => {
+      try {
+        const url = `https://fonts.googleapis.com/css2?family=${encodeURIComponent(family)}:wght@${weight}&text=${encodeURIComponent(chars)}`;
+        const res = await fetch(url);
+        if (!res.ok) return null;
+        const src = (await res.text()).match(/url\((https:[^)]+)\)/)?.[1];
+        if (!src) return null;
+        return registerFace(`url(${src})`, weight);
+      } catch {
+        return null;
+      }
+    })();
+    previewCache.set(key, p);
+  }
+  return p;
+}
+
+/** 読み込んだフォントファイルをそのまま見本表示用に登録する */
+export function registerFace(source: string | ArrayBuffer, weight = 400): Promise<string | null> {
+  const alias = `pv-${++previewSeq}`;
+  const face = new FontFace(alias, source, { weight: String(weight) });
+  return face
+    .load()
+    .then((f) => {
+      document.fonts.add(f);
+      return alias;
+    })
+    .catch(() => null);
 }

@@ -8,7 +8,7 @@ import type { PlateMeshes } from './core/mesh';
 import { to3MF, toSTL, zipFiles } from './core/export';
 import { FILAMENT_SWATCHES, MAX_TEXT_COLORS, createDefaultDesign, loadDesign, remapStyles, saveDesign } from './design';
 import type { Design } from './design';
-import { fetchCatalog, loadFallbackFonts, loadGoogleFont, nearestWeight, parseFontBinary } from './fonts';
+import { fetchCatalog, loadFallbackFonts, loadGoogleFont, loadPreviewFace, nearestWeight, parseFontBinary, registerFace } from './fonts';
 import type { CatalogFont } from './fonts';
 import { Viewer } from './viewer';
 import { icon } from './icons';
@@ -24,6 +24,8 @@ let exploded = false;
 const selected = new Set<number>();
 let activeColor = 0;
 const customFonts = new Map<string, Font>();
+/** 読み込んだフォントファイルの、見本表示用の登録名 */
+const customFaces = new Map<string, Promise<string | null>>();
 const CUSTOM_PREFIX = 'file:';
 
 const syncers: (() => void)[] = [];
@@ -307,14 +309,43 @@ function fontField() {
   const displayName = () => (design.font.family.startsWith(CUSTOM_PREFIX) ? design.font.family.slice(CUSTOM_PREFIX.length) : design.font.family);
   const currentEntry = () => catalog.find((f) => f.family === design.font.family);
 
+  /** 見本に使う文字。日本語フォントには入力中の1段目、それ以外は英数字の見本 */
+  const sampleFor = (f: CatalogFont) => {
+    const first = Array.from(design.text.split('\n')[0].trim()).slice(0, 10).join('');
+    if (f.subsets.includes('japanese')) return first || 'あいう漢字';
+    const latin = Array.from(first).filter((c) => /[\x21-\x7e]/.test(c)).join('');
+    return latin || 'Abc 123';
+  };
+
+  // 一覧に見えている行だけフォントを読み込む
+  const observer = new IntersectionObserver(
+    (entries) => {
+      for (const entry of entries) {
+        if (!entry.isIntersecting) continue;
+        const el = entry.target as HTMLElement;
+        observer.unobserve(el);
+        const f = catalog.find((c) => c.family === el.dataset.family);
+        if (!f) continue;
+        const sample = sampleFor(f);
+        loadPreviewFace(f.family, nearestWeight(f.weights, design.font.weight), f.family + sample).then((alias) => {
+          if (!alias) return;
+          el.style.setProperty('--preview-font', `'${alias}'`);
+          el.classList.add('loaded');
+        });
+      }
+    },
+    { root: list, rootMargin: '120px 0px' },
+  );
+
   const renderList = () => {
+    observer.disconnect();
     const q = input.value.trim().toLowerCase();
     const items = catalog
       .filter((f) => (!jpOnly.checked || f.subsets.includes('japanese')) && (!q || f.family.toLowerCase().includes(q)))
       .slice(0, 80);
     list.replaceChildren(
-      ...items.map((f) =>
-        h(
+      ...items.map((f) => {
+        const item = h(
           'button',
           {
             type: 'button',
@@ -325,12 +356,28 @@ function fontField() {
               input.blur();
             },
           },
-          h('span', {}, f.family),
-          h('small', {}, f.subsets.includes('japanese') ? '日本語' : f.category),
-        ),
-      ),
+          h('span', { class: 'font-item-head' }, h('span', { class: 'font-name' }, f.family), h('small', {}, f.subsets.includes('japanese') ? '日本語' : f.category)),
+          h('span', { class: 'font-sample' }, sampleFor(f)),
+        );
+        item.dataset.family = f.family;
+        observer.observe(item);
+        return item;
+      }),
     );
     if (!items.length) list.append(h('div', { class: 'font-empty' }, '見つかりませんでした'));
+  };
+
+  /** 閉じているときの入力欄も、選んでいるフォントで表示する */
+  const syncInputFace = () => {
+    const fam = design.font.family;
+    const entry = currentEntry();
+    const facePromise = fam.startsWith(CUSTOM_PREFIX)
+      ? (customFaces.get(fam.slice(CUSTOM_PREFIX.length)) ?? Promise.resolve(null))
+      : loadPreviewFace(fam, entry ? nearestWeight(entry.weights, design.font.weight) : design.font.weight, fam);
+    facePromise.then((alias) => {
+      if (design.font.family !== fam) return;
+      input.style.setProperty('--preview-font', alias ? `'${alias}'` : 'inherit');
+    });
   };
 
   input.addEventListener('focus', () => {
@@ -352,6 +399,7 @@ function fontField() {
       const font = await parseFontBinary(new Uint8Array(await file.arrayBuffer()));
       const name = file.name.replace(/\.(ttf|otf|woff2?)$/i, '');
       customFonts.set(name, font);
+      customFaces.set(name, file.arrayBuffer().then((buf) => registerFace(buf)));
       commit((d) => (d.font = { family: CUSTOM_PREFIX + name, weight: 400 }));
     } catch {
       setStatus('このフォントファイルは読み込めませんでした', 'error');
@@ -367,14 +415,20 @@ function fontField() {
     weight.value = String(design.font.weight);
     weight.disabled = weights.length < 2;
   };
+  let facedFor = '';
   onSync(() => {
     if (document.activeElement !== input) input.value = displayName();
     syncWeights();
+    if (facedFor !== `${design.font.family}|${design.font.weight}`) {
+      facedFor = `${design.font.family}|${design.font.weight}`;
+      syncInputFace();
+    }
   });
 
   fetchCatalog().then((c) => {
     catalog = c;
     syncWeights();
+    syncInputFace();
   });
 
   return field(
