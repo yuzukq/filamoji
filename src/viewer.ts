@@ -1,5 +1,80 @@
 import * as THREE from 'three';
 import { OrbitControls } from 'three/examples/jsm/controls/OrbitControls.js';
+import { RoomEnvironment } from 'three/examples/jsm/environments/RoomEnvironment.js';
+
+/** 一般的な FDM の積層ピッチと線幅 (mm) */
+const LAYER_HEIGHT = 0.2;
+const LINE_WIDTH = 0.42;
+
+/**
+ * フィラメントで印刷したプラスチックの見た目。
+ * 形状は変えずに法線だけを揺らし、側面には積層の筋、上面には斜めの充填ラインを出す。
+ * 模様は部品自身の座標で計算するので、分解表示で持ち上げてもずれない。
+ */
+function createFilamentMaterial(color: string) {
+  const mat = new THREE.MeshPhysicalMaterial({
+    color: new THREE.Color(color),
+    roughness: 0.38,
+    metalness: 0,
+    specularIntensity: 0.5,
+  });
+  mat.onBeforeCompile = (shader) => {
+    shader.uniforms.uLayer = { value: LAYER_HEIGHT };
+    shader.uniforms.uLine = { value: LINE_WIDTH };
+    shader.vertexShader = shader.vertexShader
+      .replace(
+        '#include <common>',
+        `#include <common>
+varying vec3 vObjPos;
+varying vec3 vObjNormal;
+varying vec3 vViewUp;
+varying vec3 vViewAcross;`,
+      )
+      .replace(
+        '#include <begin_vertex>',
+        `#include <begin_vertex>
+vObjPos = position;
+vObjNormal = normal;
+vViewUp = normalize(normalMatrix * vec3(0.0, 0.0, 1.0));
+vViewAcross = normalize(normalMatrix * vec3(0.70710678, 0.70710678, 0.0));`,
+      );
+    shader.fragmentShader = shader.fragmentShader
+      .replace(
+        '#include <common>',
+        `#include <common>
+uniform float uLayer;
+uniform float uLine;
+varying vec3 vObjPos;
+varying vec3 vObjNormal;
+varying vec3 vViewUp;
+varying vec3 vViewAcross;
+// 丸いビードの断面: 中心で 0、境目に向かって傾きが大きくなる
+float beadSlope(float t) {
+  float s = fract(t) * 2.0 - 1.0;
+  return s / sqrt(max(1.0 - s * s * 0.92, 0.08));
+}
+// 縞が画素より細かくなる距離では模様を消してモアレを防ぐ
+float stripeFade(float t) {
+  return 1.0 - smoothstep(0.25, 0.6, fwidth(t));
+}`,
+      )
+      .replace(
+        '#include <normal_fragment_maps>',
+        `#include <normal_fragment_maps>
+{
+  vec3 on = normalize(vObjNormal);
+  float wall = 1.0 - smoothstep(0.35, 0.75, abs(on.z));
+  float top = smoothstep(0.85, 0.98, on.z);
+  float tz = vObjPos.z / uLayer;
+  float tx = dot(vObjPos.xy, vec2(0.70710678)) / uLine;
+  vec3 bump = vViewUp * (beadSlope(tz) * 0.22 * wall * stripeFade(tz))
+            + vViewAcross * (beadSlope(tx) * 0.06 * top * stripeFade(tx));
+  normal = normalize(normal + bump);
+}`,
+      );
+  };
+  return mat;
+}
 
 export interface ViewPart {
   key: string;
@@ -43,7 +118,13 @@ export class Viewer {
     this.controls.dampingFactor = 0.12;
     this.controls.screenSpacePanning = true;
 
-    this.scene.add(new THREE.HemisphereLight(0xffffff, 0xb9c2cc, 1.6));
+    // 映り込み用の室内環境。プラスチックらしいツヤはここから出る
+    const pmrem = new THREE.PMREMGenerator(this.renderer);
+    this.scene.environment = pmrem.fromScene(new RoomEnvironment(), 0.04).texture;
+    this.scene.environmentIntensity = 0.22;
+    pmrem.dispose();
+
+    this.scene.add(new THREE.HemisphereLight(0xffffff, 0xb9c2cc, 1.3));
     const key = new THREE.DirectionalLight(0xffffff, 2.2);
     key.position.set(-60, -90, 160);
     key.castShadow = true;
@@ -100,7 +181,7 @@ export class Viewer {
       const geo = new THREE.BufferGeometry();
       geo.setAttribute('position', new THREE.BufferAttribute(p.positions, 3));
       geo.computeVertexNormals();
-      const mat = new THREE.MeshStandardMaterial({ color: new THREE.Color(p.color), roughness: 0.62, metalness: 0.02 });
+      const mat = createFilamentMaterial(p.color);
       const mesh = new THREE.Mesh(geo, mat);
       mesh.castShadow = true;
       mesh.receiveShadow = true;
