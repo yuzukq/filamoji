@@ -633,6 +633,8 @@ textarea::placeholder {
 
 /* トグル */
 .toggle {
+  /* 外すと、隠した input がパネルのスクロールに追従せず、クリック時のフォーカスでページ全体がスクロールして白くなる */
+  position: relative;
   display: flex;
   align-items: center;
   gap: 10px;
